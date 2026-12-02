@@ -10,7 +10,8 @@
   <img alt="Language" src="https://img.shields.io/badge/language-Delphi%2FPascal-E3342F">
   <img alt="Also" src="https://img.shields.io/badge/edition-PowerShell-5391FE">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
-  <img alt="Version" src="https://img.shields.io/badge/version-2.5.1-green">
+  <img alt="PowerShell version" src="https://img.shields.io/badge/ps1-2.5.2-green">
+  <img alt="EXE version" src="https://img.shields.io/badge/exe-2.5.1-green">
 </p>
 
 ---
@@ -114,7 +115,10 @@ each.
 | Language | Delphi 7 / Object Pascal | Windows PowerShell |
 | Footprint | Single self-contained `.exe`, no runtime deps | Script; runs under built-in PowerShell |
 | Best for | Locked-down boxes, no scripting allowed | Boxes where PowerShell execution is permitted |
+| Current version | 2.5.1 | 2.5.2 |
 | Behavior | Identical command set & counters | Identical command set & counters |
+| Exit codes | Not set | `0` OK, `1` action failed, `2` invalid parameter, `3` not elevated |
+| On failure | Points you to the `.dat` log | Also prints `logman`'s own error message |
 
 Both editions implement the **same `-1/-2/-3/-4` workflow** and the **same counter set** — pick
 whichever fits the target environment's policy.
@@ -128,8 +132,9 @@ whichever fits the target environment's policy.
 - **Administrator privileges** — the tool must run from an **elevated** command prompt; it
   refuses to continue otherwise.
 - **Disk space** for the collected `.BLG` file (performance logs can grow quickly under load).
-- For the PowerShell edition: permission to run `.ps1` scripts (e.g. an appropriate
-  `ExecutionPolicy`).
+- For the PowerShell edition: **Windows PowerShell 3.0 or later** (built into Windows Server
+  2012 / Windows 8 and newer; PowerShell 7 also works) and permission to run `.ps1` scripts
+  (e.g. an appropriate `ExecutionPolicy`).
 
 ---
 
@@ -169,10 +174,13 @@ rpdcli -4
 PowerShell edition equivalent:
 
 ```powershell
-.\RPDCLI.ps1 -1
-.\RPDCLI.ps1 -2
-.\RPDCLI.ps1 -3 -debug
-.\RPDCLI.ps1 -4
+# From an elevated PowerShell window, in the working folder
+Set-ExecutionPolicy -Scope Process Bypass   # only if your policy blocks scripts
+.\RPDCLI.ps1 -1          # or -install
+.\RPDCLI.ps1 -2          # or -start
+.\RPDCLI.ps1 -3 -debug   # or -stop -debug
+.\RPDCLI.ps1 -4          # or -clean
+$LASTEXITCODE            # 0 = the last step succeeded
 ```
 
 📺 **Video walkthrough:** https://youtu.be/d8xz5r_b0sQ
@@ -192,12 +200,21 @@ Each numeric switch has friendly aliases (case-insensitive).
 
 **Modifier**
 
-| Flag | Applies to | Effect |
-|------|-----------|--------|
-| `-debug` (`-d`) | `-3` | Keep temp/definition files **and** generate a `report.html` summary instead of cleaning them up |
+| Flag | Position | Effect |
+|------|----------|--------|
+| `-debug` (`-d`) | Second argument, after any command | Keep the temp files from this run instead of deleting them. With `-1` this keeps `RDIPDC.xml` and `lmimp.dat`; with `-3` it keeps `lmsto.dat` and the `report.html` / `report.xml` / `report.xsl` that Windows generates when the collector stops |
 
-> Running the tool with no argument (or an unrecognized one) prints a "not a valid parameter"
-> message and exits without making changes.
+> Running the tool with **no argument** prints the list of valid parameters. An **unrecognized**
+> argument prints a "not a valid parameter" message. Neither makes any changes.
+
+**Exit codes (PowerShell edition, v2.5.2+)**
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success (or help shown) |
+| `1` | The `logman` step failed (the message from `logman` is printed) |
+| `2` | Invalid parameter |
+| `3` | Not running elevated |
 
 ---
 
@@ -207,11 +224,12 @@ RPDCLI assembles a counter set tuned for **server + SQL Server + SSAS + IIS** tr
 Sampling is every **15 seconds** with **unlimited duration** (you control the window with
 `-2`/`-3`). Highlights:
 
-**Operating system / hardware**
+**Operating system / hardware** (always)
 - `\Processor(*)\*`, `\Processor Performance(*)\*`
 - `\PhysicalDisk(*)\*` — disk latency, queue length, throughput
-- `\Memory\*`, `\Paging File(*)\*`
-- `\System\*`, `\Process(*)\*`
+- `\Memory\*`, `\Paging File\*`
+- `\System\*`, `\Process(*)\*`, `\Network Interface(*)\*`
+- `\.NET CLR Memory(_Global_)\*`, `\.NET CLR Exceptions(*)\*`
 
 **SQL Server** (default **and** named instances — `SQLServer:` / `MSSQL$<instance>:`)
 - `Wait Statistics(*)`, `Access Methods`, `Buffer Manager`, `Databases(*)`,
@@ -219,15 +237,20 @@ Sampling is every **15 seconds** with **unlimited duration** (you control the wi
 
 **SQL Server Analysis Services (SSAS/OLAP)**
 - `MSAS*` counter groups (Cache, Connection, Locks, MDX, Memory, Processing, Proc
-  Aggregations/Indexes, Storage Engine, Threads, …) — covering **multiple SSAS versions
-  through SSAS 2019**
+  Aggregations/Indexes, Storage Engine, Threads, …) — for a default SSAS instance, every
+  version from **SSAS 2008 (`MSAS10`) through SSAS 2022 (`MSAS16`)** is requested; named
+  instances use `MSOLAP$<instance>:`
 
-**IIS / web stack** (only when IIS is detected)
+**IIS / web stack** (when IIS is detected)
 - `Web Service(*)`, `Web Service Cache`, `HTTP Service*`, `W3SVC_W3WP`, `WAS_W3WP`
-- `ASP.NET`, `Active Server Pages`, `.NET CLR Memory`, `.NET CLR Exceptions`
+- `ASP.NET`, `Active Server Pages`
 
 > Named SQL/SSAS instances are injected dynamically based on what `net start` reports, so you
 > don't have to know instance names ahead of time.
+>
+> **Fallback:** if no SQL Server instance is running (or `net start` fails), the tool uses its
+> **default** profile: the default-instance `SQLServer:` counters plus `ASP.NET` and
+> `Active Server Pages`. Counters that don't exist on the box are simply not collected.
 
 ---
 
@@ -264,14 +287,18 @@ Run the tool from a dedicated working directory (e.g. `C:\PerfmonData`). Files y
 
 | File | Purpose |
 |------|---------|
-| `*.BLG` | ✅ **The collected performance log** (the thing you keep & analyze) |
-| `report.html` | Summary report (kept only with `-3 -debug`) |
+| `<COMPUTERNAME>_RDIPDC_yyyyMMdd_HHmm.blg` | ✅ **The collected performance log** (the thing you keep & analyze) |
+| `report.html`, `report.xml`, `report.xsl` | Summary report generated by Windows when the collector stops (kept only with `-3 -debug`) |
 | `RDIPDC.xml` | Generated Perfmon collector definition (temp) |
 | `mssqlinst.dat` | Output of `net start`, used for instance detection (temp) |
 | `lmimp.dat`, `lmsta.dat`, `lmsto.dat`, `lmdel.dat` | `logman` command logs (temp) |
 | `RDIPDC.lck`, `RDIPDC.log` | Collector lock/log (temp) |
 
-Temp files are removed by `-3` (without `-debug`) and `-4`.
+Every run deletes leftover temp files when it starts, and deletes its own temp files when it
+finishes unless `-debug` is the second argument. The `.blg` file is never deleted.
+
+> In the PowerShell edition (v2.5.2+), the `.dat` logs capture both the normal output and the
+> error output of `net` / `logman`.
 
 ---
 
@@ -315,6 +342,13 @@ compiled on a Windows XP VM). To build:
 - **`.BLG` file grows very large.**
   That's expected under heavy load with a 15s interval. Keep the collection window short — start
   (`-2`), reproduce the issue, stop (`-3`) — and ensure the working directory has free space.
+- **"Collector creation failed" / "starting failed" / "stopping failed".**
+  Re-run the same command with `-debug` as the second argument (e.g. `rpdcli -1 -debug`) and
+  read the matching `.dat` file (`lmimp.dat`, `lmsta.dat`, `lmsto.dat`, `lmdel.dat`). The
+  PowerShell edition also prints `logman`'s error message and exit code directly.
+- **PowerShell: "A parameter cannot be found that matches parameter name 'install'"**, or
+  `-debug` doesn't keep any files.
+  You're running `RPDCLI.ps1` v2.5.1, where only `-1`…`-4` worked. Update to v2.5.2.
 - **`logman` says the collector already exists.**
   Run `rpdcli -4` to remove a previous `RPDCLI` collector, then re-register with `-1`.
 - **PowerShell won't run the script.**
@@ -326,8 +360,11 @@ compiled on a Windows XP VM). To build:
 ## FAQ
 
 **Does it need SQL Server installed?**
-No. On a plain Windows box it still collects the OS/hardware counters. SQL Server, SSAS, and IIS
-counter groups are added **only when those workloads are detected**.
+No. On a plain Windows box it still collects the OS/hardware counters. Named SQL Server
+instances, SSAS and the full IIS counter group are added only when those workloads are
+detected. With no SQL Server running, the default-instance SQL counters are still requested and
+Perfmon simply skips them (see the fallback note under
+[What gets collected](#what-gets-collected)).
 
 **Does it modify my server or SQL Server?**
 No. It only creates/starts/stops/deletes a Perfmon **data collector** via `logman` and writes
@@ -338,8 +375,9 @@ log files into its working directory.
 `-3` (stop).
 
 **EXE or PowerShell — which should I use?**
-Functionally identical. Use the `.exe` on locked-down boxes; use the `.ps1` where scripting is
-allowed and you'd rather read/modify the source.
+Same commands and counters. Use the `.exe` on locked-down boxes; use the `.ps1` where scripting
+is allowed and you'd rather read/modify the source. The `.ps1` also sets exit codes and prints
+`logman`'s error messages, which helps when you call it from other scripts.
 
 **Where does the name come from?**
 **RPDCLI** = **R**eksadata **P**erformance **D**ata collector, **CLI** edition — originally an
@@ -349,6 +387,11 @@ internal tool at PT. Reksa Data Indonesia, later open-sourced.
 
 ## Credits & history
 
+- **Version 2.5.2 (PowerShell edition)** — word switches (`-install`, `-start`, `-stop`,
+  `-clean`, …) and `-debug` work again; all files are written to the folder the script runs
+  from; the default SSAS instance is detected correctly; the collector XML uses `<Name>`
+  elements again; each step's result comes from `logman`'s exit code, so it works on
+  non-English Windows; exit codes added; requires PowerShell 3.0+.
 - **Version 2.5.1** — version text updated, SSAS 2019 counters added, `FileContent` enabled,
   and the `-debug` flag introduced (keeps temp/report files for examination).
 - © 2016–2020 **PT. Reksa Data Indonesia** (decommissioned).
