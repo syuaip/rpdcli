@@ -1,192 +1,252 @@
 # RPDCLI.ps1
 # Reksadata Performance Data Collector Command Line Version - PowerShell Edition
+# Version 2.5.2
+#   Fix: word switches (-i, -install, -start, -stop, -clean, ...) and -d / -debug work again.
+#        Arguments are read from $args (like ParamStr() in the EXE), so PowerShell no longer
+#        binds them to its own common parameters (e.g. -Debug, -InformationAction).
+#   Fix: every file is resolved against the current folder and logman / net are called
+#        directly, so RDIPDC.xml and the .dat logs are always in the same folder.
+#   Fix: SSAS instance name parsing (off-by-one dropped the first character, so the
+#        default SSAS instance was never recognised).
+#   Fix: <Name> element (was <n>) for the collector set and the collector.
+#   Fix: success is judged by logman's exit code instead of English output text; stderr
+#        is captured into the .dat log too, and logman's message is shown on failure.
+#   Fix: XML is written as UTF-8 without BOM, path values are XML-escaped, UNC folders work.
+#   Change: the counter list is defined once and used for <Counter> and <CounterDisplayName>.
+#   Change: exit codes - 0 OK, 1 action failed, 2 invalid parameter, 3 not elevated.
 # Version 2.5.1
 #   Change version text from corp to name.
 #   Cover SSAS 2019 counters.
 #   Enable function: FileContent
-#   Added -debug parameter to allow temp and report files not to be deleted for examination 
-# Copyright ©2016-2020, PT. Reksa Data Indonesia (Decommisioned)
-# Copyright ©2020-2022, Arief Nugraha (Release to Public - Apache License 2.0)
+#   Added -debug parameter to allow temp and report files not to be deleted for examination
+# Copyright (c)2016-2020, PT. Reksa Data Indonesia (Decommisioned)
+# Copyright (c)2020-2022, Arief Nugraha (Release to Public - Apache License 2.0)
 # Purpose: Windows Performance Data Collector Setup, Ops and Cleaning Up
-# PowerShell conversion by Amazon Q
+#
+# Usage (from an elevated PowerShell window, in the folder where the .BLG should be written):
+#   .\RPDCLI.ps1 -1          (or -i, -install, -setup, -register)
+#   .\RPDCLI.ps1 -2          (or -r, -run, -start)
+#   .\RPDCLI.ps1 -3          (or -s, -stop)        add -d / -debug to keep temp/report files
+#   .\RPDCLI.ps1 -4          (or -c, -clean, -clear, -deregister)
+#
+# NOTE: there is intentionally no param() block. With one, PowerShell parses -install,
+# -debug, etc. as parameter names and the documented command syntax breaks.
 
-param(
-    [Parameter(Position=0)]
-    [string]$Action,
-    
-    [Parameter(Position=1)]
-    [switch]$KeepTempFiles
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------------------
+# Script state and constants
+# ---------------------------------------------------------------------------
+$script:Version       = '2.5.2'
+$script:CollectorName = 'RPDCLI'
+$script:RawArgs       = @($args | ForEach-Object { [string]$_ })   # -1 arrives as Int32; normalise to text
+$script:WorkDir       = (Get-Location -PSProvider FileSystem).ProviderPath
+
+$script:SQLServerInstances  = @()
+$script:OLAPServerInstances = @()
+$script:SQLInstance         = '[Auto]'      # '[Auto]' or 'Default' - same meaning as the EXE
+$script:IISExists           = $false
+
+$script:TempFiles = @(
+    'RDIPDC.xml', 'RDIPDC.lck', 'report.html', 'report.xml', 'report.xsl',
+    'mssqlinst.dat', 'lmimp.dat', 'lmsta.dat', 'RDIPDC.log', 'lmsto.dat', 'lmdel.dat'
 )
 
-# Global variables
-$script:SQLServerInstances = @()
-$script:OLAPServerInstances = @()
-$script:SQLInstance = "[Auto]"
-$script:IISExists = $false
-$script:ValidParam = $false
+$script:BaseCountersHead = @('\.NET CLR Exceptions(*)\*', '\.NET CLR Memory(_Global_)\*')
+$script:SystemCounters   = @('\Processor(*)\*', '\Processor Performance(*)\*', '\PhysicalDisk(*)\*', '\System\*', '\Process(*)\*')
+$script:BaseCountersTail = @('\Network Interface(*)\*', '\Memory\*', '\Paging File\*')
 
-# Function to start hidden process and wait for completion
-function Start-ProcessHidden {
+$script:IisCounters = @(
+    '\Active Server Pages\*', '\ASP.NET\*', '\HTTP Service\*', '\HTTP Service Request Queues(*)\*',
+    '\HTTP Service Url Groups(*)\*', '\W3SVC_W3WP\*', '\WAS_W3WP\*', '\Web Service(*)\*', '\Web Service Cache\*'
+)
+# The EXE's "default instance" template always carries these two, with or without IIS.
+$script:DefaultModeAspCounters = @('\Active Server Pages\*', '\ASP.NET\*')
+
+$script:SqlObjects = @(
+    'Wait Statistics(*)\*', 'Access Methods\*', 'Buffer Manager\*', 'Databases(*)\*',
+    'Latches\*', 'Locks(_Total)\*', 'SQL Statistics\*', 'Transactions\*'
+)
+$script:OlapObjects = @(
+    'Cache\*', 'Connection\*', 'Locks\*', 'MDX\*', 'Memory\*', 'Proc Aggregations\*',
+    'Proc Indexes\*', 'Processing\*', 'Storage Engine Query\*', 'Threads\*'
+)
+# Default SSAS instance: the counter object name depends on the SSAS version (2008 .. 2022),
+# so all of them are requested, exactly like the EXE. Missing objects are simply not collected.
+$script:SsasDefaultPrefixes = @('MSAS10', 'MSAS10_50', 'MSAS11', 'MSAS12', 'MSAS13', 'MSAS14', 'MSAS15', 'MSAS16')
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+function Get-WorkPath {
+    param([string]$Name)
+    return (Join-Path $script:WorkDir $Name)
+}
+
+function ConvertTo-XmlText {
+    param([string]$Text)
+    return [System.Security.SecurityElement]::Escape($Text)
+}
+
+# Runs a native command, captures stdout + stderr, optionally saves it to a .dat log in the
+# work folder (kept with -debug), and returns the real exit code.
+function Invoke-NativeCommand {
     param(
-        [string]$FileName,
-        [bool]$WaitForExit = $true
+        [string]$FilePath,
+        [string[]]$ArgumentList,
+        [string]$LogFile
     )
-    
+
+    $ErrorActionPreference = 'Continue'   # stderr from native tools must not become a terminating error
+    $global:LASTEXITCODE = 0
+    $output = @()
+    $exitCode = -1
     try {
-        $processInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $processInfo.FileName = "cmd.exe"
-        $processInfo.Arguments = "/C $FileName"
-        $processInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
-        $processInfo.CreateNoWindow = $true
-        $processInfo.UseShellExecute = $false
-        
-        $process = New-Object System.Diagnostics.Process
-        $process.StartInfo = $processInfo
-        
-        if ($process.Start()) {
-            if ($WaitForExit) {
-                $process.WaitForExit()
-                $exitCode = $process.ExitCode
-                $process.Close()
-                return 0
-            }
-            return 1
-        }
-        else {
-            return 9
-        }
+        $output = @(& $FilePath @ArgumentList 2>&1 | ForEach-Object { "$_" })
+        $exitCode = $global:LASTEXITCODE
     }
     catch {
-        Write-Error "Failed to start process: $_"
-        return 9
+        $output = @("Failed to run ${FilePath}: $($_.Exception.Message)")
     }
-}
 
-# Function to get version information
-function Get-BuildInfoAsString {
-    return "2.5.1"
-}
-
-# Function to check if running on 64-bit system
-function Test-Is64Bit {
-    return [Environment]::Is64BitOperatingSystem
-}
-
-# Function to detect SQL Server instances
-function Find-SQLServerInstances {
-    Write-Host "Checking installed SQL Instances..."
-    
-    $script:SQLInstance = "[Auto]"
-    $script:IISExists = $false
-    $script:SQLServerInstances = @()
-    $script:OLAPServerInstances = @()
-    
-    try {
-        $cmdStr = "net start"
-        $result = Start-ProcessHidden "$cmdStr > mssqlinst.dat" $true
-        Start-Sleep -Milliseconds 2500
-        
-        if ($result -eq 0) {
-            Write-Host "Analyzing running services..."
-            
-            if (Test-Path "mssqlinst.dat") {
-                $services = Get-Content "mssqlinst.dat"
-                
-                foreach ($line in $services) {
-                    $trimmedLine = $line.Trim()
-                    
-                    # Check for SQL Server instances
-                    if ($trimmedLine.StartsWith("SQL Server (")) {
-                        $instanceName = $trimmedLine.Substring(12)
-                        $instanceName = $instanceName.Substring(0, $instanceName.IndexOf(")"))
-                        Write-Host "Found installed SQL Instance: $instanceName"
-                        $script:SQLServerInstances += $instanceName
-                    }
-                    
-                    # Check for OLAP instances
-                    if ($trimmedLine.StartsWith("SQL Server Analysis Services (")) {
-                        $instanceName = $trimmedLine.Substring(31)
-                        $instanceName = $instanceName.Substring(0, $instanceName.IndexOf(")"))
-                        Write-Host "Found installed OLAP Instance: $instanceName"
-                        $script:OLAPServerInstances += $instanceName
-                    }
-                    
-                    # Check for IIS
-                    if ($trimmedLine.StartsWith("World Wide Web Publishing Service")) {
-                        Write-Host "Found installed IIS Instance."
-                        $script:IISExists = $true
-                    }
-                }
-                
-                # Determine SQL instance configuration
-                if ($script:SQLServerInstances.Count -eq 1 -and $script:SQLServerInstances[0] -eq "MSSQLSERVER") {
-                    Write-Host "Found only Default SQL Instance"
-                    $script:SQLInstance = "Default"
-                }
-                elseif ($script:SQLServerInstances.Count -eq 0) {
-                    Write-Host "Found no SQL Instance. Dropping to default option/instance."
-                    $script:SQLInstance = "Default"
-                }
-                else {
-                    Write-Host "Total SQL Instance(s): $($script:SQLServerInstances.Count)"
-                }
-                
-                if ($script:OLAPServerInstances.Count -eq 0) {
-                    Write-Host "Found no OLAP Instance."
-                }
-                else {
-                    Write-Host "Total OLAP Instance(s): $($script:OLAPServerInstances.Count). Set to Auto."
-                    $script:SQLInstance = "[Auto]"
-                }
-                
-                if ($script:IISExists) {
-                    Write-Host "Found IIS Instance. Set to Auto."
-                    $script:SQLInstance = "[Auto]"
-                }
-            }
-        }
-        else {
-            Write-Host "Failed to check services. Running with default value of SQL instance: default instance."
-        }
+    if ($LogFile) {
+        try { [System.IO.File]::WriteAllLines((Get-WorkPath $LogFile), [string[]]$output) } catch { }
     }
-    catch {
-        Write-Error "Error detecting SQL Server instances: $_"
-    }
+
+    return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
 }
 
-# Function to delete a single file
-function Remove-SingleFile {
-    param([string]$FileName)
-    
-    if (Test-Path $FileName) {
-        Start-Sleep -Milliseconds 50
-        try {
-            Remove-Item $FileName -Force -ErrorAction SilentlyContinue
-        }
-        catch {
-            # Ignore errors
-        }
-    }
+function Test-IsElevated {
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal   = New-Object Security.Principal.WindowsPrincipal($currentUser)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# Function to delete temporary and report files
 function Remove-DataFiles {
-    $filesToDelete = @(
-        "RDIPDC.xml", "RDIPDC.lck", "report.html", "report.xml", 
-        "report.xsl", "mssqlinst.dat", "lmimp.dat", "lmsta.dat", 
-        "RDIPDC.log", "lmsto.dat", "lmdel.dat"
-    )
-    
-    foreach ($file in $filesToDelete) {
-        Remove-SingleFile $file
+    foreach ($file in $script:TempFiles) {
+        $path = Get-WorkPath $file
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
-# Function to create Performance Monitor XML configuration
-function New-PerfmonXML {
-    try {
-        $currentDir = Get-Location
-        $xmlContent = @"
+# ---------------------------------------------------------------------------
+# Detection (same rules as DetectSQLServerInstancesInstalled in the EXE)
+# ---------------------------------------------------------------------------
+function Find-SQLServerInstances {
+    Write-Host 'Checking installed SQL Instances...'
+
+    $script:SQLInstance         = '[Auto]'
+    $script:IISExists           = $false
+    $script:SQLServerInstances  = @()
+    $script:OLAPServerInstances = @()
+
+    $result = Invoke-NativeCommand -FilePath 'net.exe' -ArgumentList @('start') -LogFile 'mssqlinst.dat'
+    if ($result.ExitCode -ne 0) {
+        Write-Host 'Failed to check services. Running with default value of SQL instance: default instance.'
+        $script:SQLInstance = 'Default'
+        return
+    }
+
+    Write-Host 'Analyzing running services...'
+    foreach ($line in $result.Output) {
+        $trimmed = $line.Trim()
+
+        if ($trimmed -match '^SQL Server \(([^)]+)\)') {
+            $name = $Matches[1]
+            Write-Host "Found installed SQL Instance: $name"
+            $script:SQLServerInstances += $name
+        }
+        elseif ($trimmed -match '^SQL Server Analysis Services \(([^)]+)\)') {
+            $name = $Matches[1]
+            Write-Host "Found installed OLAP Instance: $name"
+            $script:OLAPServerInstances += $name
+        }
+        elseif ($trimmed.StartsWith('World Wide Web Publishing Service')) {
+            Write-Host 'Found installed IIS Instance.'
+            $script:IISExists = $true
+        }
+    }
+
+    $sqlCount = $script:SQLServerInstances.Count
+    if ($sqlCount -eq 1 -and $script:SQLServerInstances[0] -eq 'MSSQLSERVER') {
+        Write-Host 'Found only Default SQL Instance'
+        $script:SQLInstance = 'Default'
+    }
+
+    if ($sqlCount -eq 0) {
+        Write-Host 'Found no SQL Instance. Dropping to default option/instance.'
+        $script:SQLInstance = 'Default'
+    }
+    else {
+        Write-Host "Total SQL Instance(s): $sqlCount"
+    }
+
+    if ($script:OLAPServerInstances.Count -eq 0) {
+        Write-Host 'Found no OLAP Instance.'
+    }
+    else {
+        Write-Host "Total OLAP Instance(s): $($script:OLAPServerInstances.Count). Set to Auto."
+        $script:SQLInstance = '[Auto]'
+    }
+
+    if ($script:IISExists) {
+        Write-Host 'Found IIS Instance. Set to Auto.'
+        $script:SQLInstance = '[Auto]'
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Counter list - single source of truth for <Counter> and <CounterDisplayName>
+# Order matches the EXE's CreatePerfmonXML.
+# ---------------------------------------------------------------------------
+function Get-CounterList {
+    $list = New-Object 'System.Collections.Generic.List[string]'
+    $isDefault = ($script:SQLInstance -eq 'Default')
+
+    foreach ($c in $script:BaseCountersHead) { $list.Add($c) }
+
+    if ($isDefault) {
+        foreach ($c in $script:DefaultModeAspCounters) { $list.Add($c) }
+    }
+    elseif ($script:IISExists) {
+        foreach ($c in $script:IisCounters) { $list.Add($c) }
+    }
+
+    foreach ($c in $script:SystemCounters) { $list.Add($c) }
+
+    $sqlInstances = if ($isDefault) { @('MSSQLSERVER') } else { @($script:SQLServerInstances) }
+    foreach ($instance in $sqlInstances) {
+        $prefix = if ($instance -eq 'MSSQLSERVER') { 'SQLServer' } else { 'MSSQL$' + $instance }
+        foreach ($obj in $script:SqlObjects) { $list.Add('\' + $prefix + ':' + $obj) }
+    }
+
+    foreach ($olap in @($script:OLAPServerInstances)) {
+        $prefixes = if ($olap -eq 'MSSQLSERVER') { $script:SsasDefaultPrefixes } else { @('MSOLAP$' + $olap) }
+        foreach ($prefix in $prefixes) {
+            foreach ($obj in $script:OlapObjects) { $list.Add('\' + $prefix + ':' + $obj) }
+        }
+    }
+
+    foreach ($c in $script:BaseCountersTail) { $list.Add($c) }
+
+    return ,$list.ToArray()
+}
+
+# ---------------------------------------------------------------------------
+# Perfmon XML
+# ---------------------------------------------------------------------------
+function Get-PerfmonXml {
+    param([string[]]$Counters)
+
+    $dir     = ConvertTo-XmlText $script:WorkDir
+    $name    = ConvertTo-XmlText $script:CollectorName
+    $counter = ($Counters | ForEach-Object { '<Counter>' + (ConvertTo-XmlText $_) + '</Counter>' }) -join "`r`n"
+    $display = ($Counters | ForEach-Object { '<CounterDisplayName>' + (ConvertTo-XmlText $_) + '</CounterDisplayName>' }) -join "`r`n"
+
+    $xml = @"
 <?xml version="1.0" encoding="UTF-8"?>
 <DataCollectorSet>
 <Status>1</Status>
@@ -200,10 +260,10 @@ function New-PerfmonXML {
 <DisplayNameUnresolved>
 </DisplayNameUnresolved>
 <SchedulesEnabled>-1</SchedulesEnabled>
-<LatestOutputLocation>$currentDir</LatestOutputLocation>
-<n>RPDCLI</n>
-<OutputLocation>$currentDir</OutputLocation>
-<RootPath>$currentDir</RootPath>
+<LatestOutputLocation>$dir</LatestOutputLocation>
+<Name>$name</Name>
+<OutputLocation>$dir</OutputLocation>
+<RootPath>$dir</RootPath>
 <Segment>-1</Segment>
 <SegmentMaxDuration>86400</SegmentMaxDuration>
 <SegmentMaxSize>0</SegmentMaxSize>
@@ -227,276 +287,21 @@ function New-PerfmonXML {
 <StopOnCompletion>0</StopOnCompletion>
 <PerformanceCounterDataCollector>
 <DataCollectorType>0</DataCollectorType>
-<n>HealthCheck</n>
+<Name>HealthCheck</Name>
 <FileName>RDIPDC</FileName>
 <FileNameFormat>3</FileNameFormat>
 <FileNameFormatPattern>\_yyyyMMdd\_HHmm</FileNameFormatPattern>
 <LogAppend>0</LogAppend>
 <LogCircular>0</LogCircular>
 <LogOverwrite>-1</LogOverwrite>
-<LatestOutputLocation>$currentDir\AAA1.blg</LatestOutputLocation>
+<LatestOutputLocation>$dir\AAA1.blg</LatestOutputLocation>
 <DataSourceName>
 </DataSourceName>
 <SampleInterval>15</SampleInterval>
 <SegmentMaxRecords>0</SegmentMaxRecords>
 <LogFileFormat>3</LogFileFormat>
-<Counter>\.NET CLR Exceptions(*)\*</Counter>
-<Counter>\.NET CLR Memory(_Global_)\*</Counter>
-"@
-
-        # Add IIS counters if IIS exists
-        if ($script:IISExists) {
-            $xmlContent += @"
-<Counter>\Active Server Pages\*</Counter>
-<Counter>\ASP.NET\*</Counter>
-<Counter>\HTTP Service\*</Counter>
-<Counter>\HTTP Service Request Queues(*)\*</Counter>
-<Counter>\HTTP Service Url Groups(*)\*</Counter>
-<Counter>\W3SVC_W3WP\*</Counter>
-<Counter>\WAS_W3WP\*</Counter>
-<Counter>\Web Service(*)\*</Counter>
-<Counter>\Web Service Cache\*</Counter>
-"@
-        }
-
-        # Add basic system counters
-        $xmlContent += @"
-<Counter>\Processor(*)\*</Counter>
-<Counter>\Processor Performance(*)\*</Counter>
-<Counter>\PhysicalDisk(*)\*</Counter>
-<Counter>\System\*</Counter>
-<Counter>\Process(*)\*</Counter>
-"@
-
-        # Add SQL Server counters based on detected instances
-        if ($script:SQLInstance -eq "[Auto]") {
-            # Auto mode - add counters for all detected instances
-            foreach ($instance in $script:SQLServerInstances) {
-                if ($instance -eq "MSSQLSERVER") {
-                    # Default instance
-                    $xmlContent += @"
-<Counter>\SQLServer:Wait Statistics(*)\*</Counter>
-<Counter>\SQLServer:Access Methods\*</Counter>
-<Counter>\SQLServer:Buffer Manager\*</Counter>
-<Counter>\SQLServer:Databases(*)\*</Counter>
-<Counter>\SQLServer:Latches\*</Counter>
-<Counter>\SQLServer:Locks(_Total)\*</Counter>
-<Counter>\SQLServer:SQL Statistics\*</Counter>
-<Counter>\SQLServer:Transactions\*</Counter>
-"@
-                }
-                else {
-                    # Named instance
-                    $xmlContent += @"
-<Counter>\MSSQL`$$instance`:Wait Statistics(*)\*</Counter>
-<Counter>\MSSQL`$$instance`:Access Methods\*</Counter>
-<Counter>\MSSQL`$$instance`:Buffer Manager\*</Counter>
-<Counter>\MSSQL`$$instance`:Databases(*)\*</Counter>
-<Counter>\MSSQL`$$instance`:Latches\*</Counter>
-<Counter>\MSSQL`$$instance`:Locks(_Total)\*</Counter>
-<Counter>\MSSQL`$$instance`:SQL Statistics\*</Counter>
-<Counter>\MSSQL`$$instance`:Transactions\*</Counter>
-"@
-                }
-            }
-        }
-        elseif ($script:SQLInstance -eq "Default") {
-            # Default instance only
-            $xmlContent += @"
-<Counter>\SQLServer:Wait Statistics(*)\*</Counter>
-<Counter>\SQLServer:Access Methods\*</Counter>
-<Counter>\SQLServer:Buffer Manager\*</Counter>
-<Counter>\SQLServer:Databases(*)\*</Counter>
-<Counter>\SQLServer:Latches\*</Counter>
-<Counter>\SQLServer:Locks(_Total)\*</Counter>
-<Counter>\SQLServer:SQL Statistics\*</Counter>
-<Counter>\SQLServer:Transactions\*</Counter>
-"@
-        }
-        else {
-            # Specific named instance
-            $xmlContent += @"
-<Counter>\MSSQL`$$($script:SQLInstance)`:Wait Statistics(*)\*</Counter>
-<Counter>\MSSQL`$$($script:SQLInstance)`:Access Methods\*</Counter>
-<Counter>\MSSQL`$$($script:SQLInstance)`:Buffer Manager\*</Counter>
-<Counter>\MSSQL`$$($script:SQLInstance)`:Databases(*)\*</Counter>
-<Counter>\MSSQL`$$($script:SQLInstance)`:Latches\*</Counter>
-<Counter>\MSSQL`$$($script:SQLInstance)`:Locks(_Total)\*</Counter>
-<Counter>\MSSQL`$$($script:SQLInstance)`:SQL Statistics\*</Counter>
-<Counter>\MSSQL`$$($script:SQLInstance)`:Transactions\*</Counter>
-"@
-        }
-
-        # Add OLAP counters if instances detected
-        if ($script:OLAPServerInstances.Count -gt 0) {
-            foreach ($olapInstance in $script:OLAPServerInstances) {
-                if ($olapInstance -eq "MSSQLSERVER") {
-                    # Default OLAP instance - add all versions
-                    $ssasVersions = @("MSAS10", "MSAS10_50", "MSAS11", "MSAS12", "MSAS13", "MSAS14", "MSAS15", "MSAS16")
-                    foreach ($version in $ssasVersions) {
-                        $xmlContent += @"
-<Counter>\$version`:Cache\*</Counter>
-<Counter>\$version`:Connection\*</Counter>
-<Counter>\$version`:Locks\*</Counter>
-<Counter>\$version`:MDX\*</Counter>
-<Counter>\$version`:Memory\*</Counter>
-<Counter>\$version`:Proc Aggregations\*</Counter>
-<Counter>\$version`:Proc Indexes\*</Counter>
-<Counter>\$version`:Processing\*</Counter>
-<Counter>\$version`:Storage Engine Query\*</Counter>
-<Counter>\$version`:Threads\*</Counter>
-"@
-                    }
-                }
-                else {
-                    # Named OLAP instance
-                    $xmlContent += @"
-<Counter>\MSOLAP`$$olapInstance`:Cache\*</Counter>
-<Counter>\MSOLAP`$$olapInstance`:Connection\*</Counter>
-<Counter>\MSOLAP`$$olapInstance`:Locks\*</Counter>
-<Counter>\MSOLAP`$$olapInstance`:MDX\*</Counter>
-<Counter>\MSOLAP`$$olapInstance`:Memory\*</Counter>
-<Counter>\MSOLAP`$$olapInstance`:Proc Aggregations\*</Counter>
-<Counter>\MSOLAP`$$olapInstance`:Proc Indexes\*</Counter>
-<Counter>\MSOLAP`$$olapInstance`:Processing\*</Counter>
-<Counter>\MSOLAP`$$olapInstance`:Storage Engine Query\*</Counter>
-<Counter>\MSOLAP`$$olapInstance`:Threads\*</Counter>
-"@
-                }
-            }
-        }
-
-        # Add remaining system counters
-        $xmlContent += @"
-<Counter>\Network Interface(*)\*</Counter>
-<Counter>\Memory\*</Counter>
-<Counter>\Paging File\*</Counter>
-"@
-
-        # Add CounterDisplayName section (duplicate of Counter section for display purposes)
-        $xmlContent += @"
-<CounterDisplayName>\.NET CLR Exceptions(*)\*</CounterDisplayName>
-<CounterDisplayName>\.NET CLR Memory(_Global_)\*</CounterDisplayName>
-"@
-
-        # Repeat the same logic for CounterDisplayName as we did for Counter
-        if ($script:IISExists) {
-            $xmlContent += @"
-<CounterDisplayName>\Active Server Pages\*</CounterDisplayName>
-<CounterDisplayName>\ASP.NET\*</CounterDisplayName>
-<CounterDisplayName>\HTTP Service\*</CounterDisplayName>
-<CounterDisplayName>\HTTP Service Request Queues(*)\*</CounterDisplayName>
-<CounterDisplayName>\HTTP Service Url Groups(*)\*</CounterDisplayName>
-<CounterDisplayName>\W3SVC_W3WP\*</CounterDisplayName>
-<CounterDisplayName>\WAS_W3WP\*</CounterDisplayName>
-<CounterDisplayName>\Web Service(*)\*</CounterDisplayName>
-<CounterDisplayName>\Web Service Cache\*</CounterDisplayName>
-"@
-        }
-
-        $xmlContent += @"
-<CounterDisplayName>\Processor(*)\*</CounterDisplayName>
-<CounterDisplayName>\Processor Performance(*)\*</CounterDisplayName>
-<CounterDisplayName>\PhysicalDisk(*)\*</CounterDisplayName>
-<CounterDisplayName>\System\*</CounterDisplayName>
-<CounterDisplayName>\Process(*)\*</CounterDisplayName>
-"@
-
-        # Add SQL Server CounterDisplayName entries
-        if ($script:SQLInstance -eq "[Auto]") {
-            foreach ($instance in $script:SQLServerInstances) {
-                if ($instance -eq "MSSQLSERVER") {
-                    $xmlContent += @"
-<CounterDisplayName>\SQLServer:Wait Statistics(*)\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Access Methods\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Buffer Manager\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Databases(*)\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Latches\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Locks(_Total)\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:SQL Statistics\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Transactions\*</CounterDisplayName>
-"@
-                }
-                else {
-                    $xmlContent += @"
-<CounterDisplayName>\MSSQL`$$instance`:Wait Statistics(*)\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$instance`:Access Methods\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$instance`:Buffer Manager\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$instance`:Databases(*)\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$instance`:Latches\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$instance`:Locks(_Total)\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$instance`:SQL Statistics\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$instance`:Transactions\*</CounterDisplayName>
-"@
-                }
-            }
-        }
-        elseif ($script:SQLInstance -eq "Default") {
-            $xmlContent += @"
-<CounterDisplayName>\SQLServer:Wait Statistics(*)\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Access Methods\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Buffer Manager\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Databases(*)\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Latches\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Locks(_Total)\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:SQL Statistics\*</CounterDisplayName>
-<CounterDisplayName>\SQLServer:Transactions\*</CounterDisplayName>
-"@
-        }
-        else {
-            $xmlContent += @"
-<CounterDisplayName>\MSSQL`$$($script:SQLInstance)`:Wait Statistics(*)\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$($script:SQLInstance)`:Access Methods\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$($script:SQLInstance)`:Buffer Manager\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$($script:SQLInstance)`:Databases(*)\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$($script:SQLInstance)`:Latches\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$($script:SQLInstance)`:Locks(_Total)\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$($script:SQLInstance)`:SQL Statistics\*</CounterDisplayName>
-<CounterDisplayName>\MSSQL`$$($script:SQLInstance)`:Transactions\*</CounterDisplayName>
-"@
-        }
-
-        # Add OLAP CounterDisplayName entries
-        if ($script:OLAPServerInstances.Count -gt 0) {
-            foreach ($olapInstance in $script:OLAPServerInstances) {
-                if ($olapInstance -eq "MSSQLSERVER") {
-                    $ssasVersions = @("MSAS10", "MSAS10_50", "MSAS11", "MSAS12", "MSAS13", "MSAS14", "MSAS15", "MSAS16")
-                    foreach ($version in $ssasVersions) {
-                        $xmlContent += @"
-<CounterDisplayName>\$version`:Cache\*</CounterDisplayName>
-<CounterDisplayName>\$version`:Connection\*</CounterDisplayName>
-<CounterDisplayName>\$version`:Locks\*</CounterDisplayName>
-<CounterDisplayName>\$version`:MDX\*</CounterDisplayName>
-<CounterDisplayName>\$version`:Memory\*</CounterDisplayName>
-<CounterDisplayName>\$version`:Proc Aggregations\*</CounterDisplayName>
-<CounterDisplayName>\$version`:Proc Indexes\*</CounterDisplayName>
-<CounterDisplayName>\$version`:Processing\*</CounterDisplayName>
-<CounterDisplayName>\$version`:Storage Engine Query\*</CounterDisplayName>
-<CounterDisplayName>\$version`:Threads\*</CounterDisplayName>
-"@
-                    }
-                }
-                else {
-                    $xmlContent += @"
-<CounterDisplayName>\MSOLAP`$$olapInstance`:Cache\*</CounterDisplayName>
-<CounterDisplayName>\MSOLAP`$$olapInstance`:Connection\*</CounterDisplayName>
-<CounterDisplayName>\MSOLAP`$$olapInstance`:Locks\*</CounterDisplayName>
-<CounterDisplayName>\MSOLAP`$$olapInstance`:MDX\*</CounterDisplayName>
-<CounterDisplayName>\MSOLAP`$$olapInstance`:Memory\*</CounterDisplayName>
-<CounterDisplayName>\MSOLAP`$$olapInstance`:Proc Aggregations\*</CounterDisplayName>
-<CounterDisplayName>\MSOLAP`$$olapInstance`:Proc Indexes\*</CounterDisplayName>
-<CounterDisplayName>\MSOLAP`$$olapInstance`:Processing\*</CounterDisplayName>
-<CounterDisplayName>\MSOLAP`$$olapInstance`:Storage Engine Query\*</CounterDisplayName>
-<CounterDisplayName>\MSOLAP`$$olapInstance`:Threads\*</CounterDisplayName>
-"@
-                }
-            }
-        }
-
-        $xmlContent += @"
-<CounterDisplayName>\Network Interface(*)\*</CounterDisplayName>
-<CounterDisplayName>\Memory\*</CounterDisplayName>
-<CounterDisplayName>\Paging File\*</CounterDisplayName>
+$counter
+$display
 </PerformanceCounterDataCollector>
 <Schedule>
 	<StartDate>8/17/2014</StartDate>
@@ -535,204 +340,156 @@ function New-PerfmonXML {
 </DataCollectorSet>
 "@
 
-        # Write XML content to file
-        $xmlContent | Out-File -FilePath "RDIPDC.xml" -Encoding UTF8
-        Start-Sleep -Milliseconds 500
+    # Normalise to CRLF regardless of how this .ps1 was checked out (LF vs CRLF).
+    return (($xml -replace "`r`n", "`n") -replace "`n", "`r`n") + "`r`n"
+}
+
+function New-PerfmonXML {
+    try {
+        $xml = Get-PerfmonXml -Counters (Get-CounterList)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Get-WorkPath 'RDIPDC.xml'), $xml, $utf8NoBom)
+        return $true
     }
     catch {
-        Write-Error "Write file error: XML - $_"
+        Write-Host "Write file error: XML - $($_.Exception.Message)"
+        return $false
     }
 }
 
-# Function to check file content for specific string
-function Test-FileContent {
+# ---------------------------------------------------------------------------
+# logman lifecycle
+# ---------------------------------------------------------------------------
+function Invoke-LogmanStep {
     param(
-        [string]$FileName,
-        [string]$StringContent
+        [string[]]$Arguments,
+        [string]$LogFile,
+        [string[]]$SuccessMessage,
+        [string[]]$FailureMessage
     )
-    
-    if (Test-Path $FileName) {
-        try {
-            $content = Get-Content $FileName -First 1
-            return $content.Trim().StartsWith($StringContent)
-        }
-        catch {
-            return $false
-        }
+
+    $result = Invoke-NativeCommand -FilePath 'logman.exe' -ArgumentList $Arguments -LogFile $LogFile
+    if ($result.ExitCode -eq 0) {
+        foreach ($m in $SuccessMessage) { Write-Host $m }
+        return $true
+    }
+
+    foreach ($m in $FailureMessage) { Write-Host $m }
+    Write-Host ('logman exit code: 0x{0:X8}' -f $result.ExitCode)
+    foreach ($l in $result.Output) {
+        if ($l.Trim()) { Write-Host "  logman: $($l.Trim())" }
     }
     return $false
 }
 
-# Function to register/import Performance Monitor XML
 function Register-PerfmonXML {
-    try {
-        $result = Start-ProcessHidden "logman import -n RPDCLI -xml RDIPDC.xml > lmimp.dat" $true
-        Start-Sleep -Milliseconds 500
-        
-        if (Test-FileContent "lmimp.dat" "The command completed successfully") {
-            Write-Host "Collector created."
-            Write-Host "Run with -2 or -start as parameter to start data collection process."
-        }
-        else {
-            Write-Host "Collector creation failed. Enable debug mode and check the error message on lmimp.dat."
-        }
-    }
-    catch {
-        Write-Error "Error registering Performance Monitor XML: $_"
-    }
+    return Invoke-LogmanStep -Arguments @('import', '-n', $script:CollectorName, '-xml', (Get-WorkPath 'RDIPDC.xml')) `
+        -LogFile 'lmimp.dat' `
+        -SuccessMessage @('Collector created.', 'Run with -2 or -start as parameter to start data collection process.') `
+        -FailureMessage @('Collector creation failed. Enable debug mode and check the error message on lmimp.dat.')
 }
 
-# Function to start Performance Monitor data collection
 function Start-PerfmonXML {
-    try {
-        $result = Start-ProcessHidden "logman start RPDCLI > lmsta.dat" $true
-        Start-Sleep -Milliseconds 500
-        
-        if (Test-FileContent "lmsta.dat" "The command completed successfully") {
-            Write-Host "Collector started."
-            Write-Host "Run with -3 or -stop as parameter to later stop data collection process."
-        }
-        else {
-            Write-Host "Collector starting failed."
-            Write-Host "Please ensure collection already registered."
-            Write-Host "Enable debug mode and check the error message on lmsta.dat."
-        }
-    }
-    catch {
-        Write-Error "Error starting Performance Monitor: $_"
-    }
+    return Invoke-LogmanStep -Arguments @('start', $script:CollectorName) `
+        -LogFile 'lmsta.dat' `
+        -SuccessMessage @('Collector started.', 'Run with -3 or -stop as parameter to later stop data collection process.') `
+        -FailureMessage @('Collector starting failed.', 'Please ensure collection already registered.',
+                          'Enable debug mode and check the error message on lmsta.dat.')
 }
 
-# Function to stop Performance Monitor data collection
 function Stop-PerfmonXML {
-    try {
-        $result = Start-ProcessHidden "logman stop RPDCLI > lmsto.dat" $true
-        Start-Sleep -Milliseconds 500
-        
-        if (Test-FileContent "lmsto.dat" "The command completed successfully") {
-            Write-Host "Collector stopped."
-            Write-Host "Run with -4 or -clean as parameter to remove collector."
-        }
-        else {
-            Write-Host "Collector stopping failed."
-            Write-Host "Please ensure collection already registered and started."
-            Write-Host "Enable debug mode and check the error message on lmsto.dat."
-        }
-    }
-    catch {
-        Write-Error "Error stopping Performance Monitor: $_"
-    }
+    return Invoke-LogmanStep -Arguments @('stop', $script:CollectorName) `
+        -LogFile 'lmsto.dat' `
+        -SuccessMessage @('Collector stopped.', 'Run with -4 or -clean as parameter to remove collector.') `
+        -FailureMessage @('Collector stopping failed.', 'Please ensure collection already registered and started.',
+                          'Enable debug mode and check the error message on lmsto.dat.')
 }
 
-# Function to remove/delete Performance Monitor data collector
 function Remove-PerfmonXML {
-    try {
-        $result = Start-ProcessHidden "logman delete RPDCLI > lmdel.dat" $true
-        Start-Sleep -Milliseconds 500
-        
-        if (Test-FileContent "lmdel.dat" "The command completed successfully") {
-            Write-Host "Collector removed."
-            Write-Host "Run with -1 or -install as parameter to reinstall collector."
-        }
-        else {
-            Write-Host "Collector removal failed."
-            Write-Host "Please ensure collection exists and on stopped condition."
-            Write-Host "Enable debug mode and check the error message on lmdel.dat."
-        }
-    }
-    catch {
-        Write-Error "Error removing Performance Monitor: $_"
-    }
+    return Invoke-LogmanStep -Arguments @('delete', $script:CollectorName) `
+        -LogFile 'lmdel.dat' `
+        -SuccessMessage @('Collector removed.', 'Run with -1 or -install as parameter to reinstall collector.') `
+        -FailureMessage @('Collector removal failed.', 'Please ensure collection exists and on stopped condition.',
+                          'Enable debug mode and check the error message on lmdel.dat.')
 }
 
-# Function to check if running with elevated privileges
-function Test-IsElevated {
-    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($currentUser)
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-
-# Main execution logic
+# ---------------------------------------------------------------------------
+# Main - mirrors the EXE's main block
+# ---------------------------------------------------------------------------
 function Main {
-    $script:ValidParam = $false
-    
-    # Display version information
-    if (Test-Is64Bit) {
-        Write-Host "RPDC CLI v$(Get-BuildInfoAsString)/X64 - Copyright (c)2016-2022, Arief Nugraha"
-    }
-    else {
-        Write-Host "RPDC CLI v$(Get-BuildInfoAsString)/X86 - Copyright (c)2016-2022, Arief Nugraha"
-    }
-    
-    Write-Host ""
+    $action    = if ($script:RawArgs.Count -gt 0) { $script:RawArgs[0] } else { '' }
+    $keepFiles = ($script:RawArgs.Count -gt 1) -and ($script:RawArgs[1] -in @('-d', '-debug'))
+
+    $arch = if ([Environment]::Is64BitOperatingSystem) { 'X64' } else { 'X86' }
+    Write-Host "RPDC CLI v$($script:Version)/$arch - Copyright (c)2016-2022, Arief Nugraha"
+    Write-Host ''
     Remove-DataFiles
-    
-    # Show help if no parameters provided
-    if ([string]::IsNullOrEmpty($Action)) {
-        Write-Host "Valid parameters:"
-        Write-Host "  -i, -install, -1 : Install/setup/register RPDC Performance Data Collector"
-        Write-Host "  -r, -start  , -2 : Run/start RPDC Performance Data Collector"
-        Write-Host "  -s, -stop   , -3 : Stop RPDC Performance Data Collector"
-        Write-Host "  -c, -clean  , -4 : Clean up/deregister any RPDC Performance Data Collector"
-        return
+
+    if ([string]::IsNullOrEmpty($action)) {
+        Write-Host 'Valid parameters:'
+        Write-Host '  -i, -install, -1 : Install/setup/register RPDC Performance Data Collector'
+        Write-Host '  -r, -start  , -2 : Run/start RPDC Performance Data Collector'
+        Write-Host '  -s, -stop   , -3 : Stop RPDC Performance Data Collector'
+        Write-Host '  -c, -clean  , -4 : Clean up/deregister any RPDC Performance Data Collector'
+        Write-Host '  -d, -debug       : (2nd parameter) keep temp and report files for examination'
+        return 0
     }
-    
-    # Check for elevated privileges
+
     if (-not (Test-IsElevated)) {
-        Write-Host "Not started in Elevated mode. Tool cannot run any further."
-        Write-Host "Please run from a PowerShell window in Elevated mode and try again..."
-        return
+        Write-Host 'Not started in Elevated mode. Tool cannot run any further.'
+        Write-Host 'Please run from a PowerShell window in Elevated mode and try again...'
+        return 3
     }
-    
-    # Process install/setup/register commands
-    if ($Action -eq "-1" -or $Action.ToUpper() -eq "-I" -or $Action.ToUpper() -eq "-INSTALL" -or 
-        $Action.ToUpper() -eq "-SETUP" -or $Action.ToUpper() -eq "-REGISTER") {
-        $script:ValidParam = $true
-        $script:SQLServerInstances = @()
-        $script:OLAPServerInstances = @()
-        
+
+    $valid = $false
+    $ok    = $true
+
+    if ($action -in @('-1', '-i', '-install', '-setup', '-register')) {
+        $valid = $true
         Find-SQLServerInstances
-        Write-Host "Registering RPDC Performance Data Collector..."
-        New-PerfmonXML
-        Register-PerfmonXML
+        Write-Host 'Registering RPDC Performance Data Collector...'
+        $ok = (New-PerfmonXML) -and (Register-PerfmonXML)
     }
-    
-    # Process start/run commands
-    if ($Action -eq "-2" -or $Action.ToUpper() -eq "-R" -or $Action.ToUpper() -eq "-RUN" -or 
-        $Action.ToUpper() -eq "-START") {
-        $script:ValidParam = $true
-        Write-Host "Starting RPDC Performance Data Collector..."
-        Start-PerfmonXML
+    elseif ($action -in @('-2', '-r', '-run', '-start')) {
+        $valid = $true
+        Write-Host 'Starting RPDC Performance Data Collector...'
+        $ok = Start-PerfmonXML
     }
-    
-    # Process stop commands
-    if ($Action -eq "-3" -or $Action.ToUpper() -eq "-S" -or $Action.ToUpper() -eq "-STOP") {
-        $script:ValidParam = $true
-        Write-Host "Stopping RPDC Performance Data Collector..."
-        Stop-PerfmonXML
+    elseif ($action -in @('-3', '-s', '-stop')) {
+        $valid = $true
+        Write-Host 'Stopping RPDC Performance Data Collector...'
+        $ok = Stop-PerfmonXML
     }
-    
-    # Process clean/clear/deregister commands
-    if ($Action -eq "-4" -or $Action.ToUpper() -eq "-C" -or $Action.ToUpper() -eq "-CLEAR" -or 
-        $Action.ToUpper() -eq "-CLEAN" -or $Action.ToUpper() -eq "-DEREGISTER") {
-        $script:ValidParam = $true
-        Write-Host "Cleaning up RPDC Performance Data Collector..."
-        Remove-PerfmonXML
+    elseif ($action -in @('-4', '-c', '-clear', '-clean', '-deregister')) {
+        $valid = $true
+        Write-Host 'Cleaning up RPDC Performance Data Collector...'
+        $ok = Remove-PerfmonXML
     }
-    
-    # Clean up temporary files unless debug mode is enabled
-    if (-not $KeepTempFiles) {
+
+    if (-not $keepFiles) {
         Remove-DataFiles
     }
-    
-    # Show error for invalid parameters
-    if (-not $script:ValidParam) {
-        Write-Host "$Action is not a valid parameter"
+
+    if (-not $valid) {
+        Write-Host "$action is not a valid parameter"
     }
-    
-    Write-Host ""
-    Write-Host "Program exit!"
+
+    Write-Host ''
+    Write-Host 'Program exit!'
+
+    if (-not $valid) { return 2 }
+    if (-not $ok)    { return 1 }
+    return 0
 }
 
-# Execute main function
-Main
+# Run only when executed, not when dot-sourced (lets you load the functions for testing).
+if ($MyInvocation.InvocationName -ne '.') {
+    try {
+        $exitCode = Main
+    }
+    catch {
+        Write-Host "Unexpected error: $($_.Exception.Message)"
+        $exitCode = 1
+    }
+    exit $exitCode
+}
